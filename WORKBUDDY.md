@@ -32,6 +32,18 @@ ln -s ~/projects/bk/my_proj ~/sdk/bk/bk_avdk/bk_idk/projects/my_proj
 - 找不到项目时，优先去 `~/projects/` 下按平台子目录查找。
 - BK 工程的编译目录固定是 `~/sdk/bk/bk_avdk/bk_idk`，`PROJECT=<项目名>` 是相对 `projects/` 的路径。
 
+## SDK 源码位置与查接口方法
+
+- ESP-IDF：`~/sdk/esp/esp-idf`（头文件在 `components/*/include/`，用法示例在 `examples/`）
+- Armino：`~/sdk/bk/bk_avdk`（头文件在 `middleware/`、`components/`，demo 在 `bk_idk/projects/`）
+- STM32：按工程定位（CubeMX 在 `<工程>/Drivers/`，PlatformIO 在 `~/.platformio/packages/`）
+
+查接口的标准动作：
+1. `rg <符号> <SDK路径>` 或 `grep -rn <符号> <SDK路径>` 定位定义
+2. 读头文件里的注释（doxygen 格式，说明参数和用法）
+3. 看 `examples/` 或 `projects/` 里的现成用法
+
+
 ## 必须遵守的规则
 
 1. **编译前必须加载对应环境**，不要裸跑 `make` / `idf.py` / `pio`。
