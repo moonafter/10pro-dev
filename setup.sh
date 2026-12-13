@@ -59,13 +59,29 @@ install_deps() {
   export DEBIAN_FRONTEND=noninteractive
   apt update
   apt install -y \
-    build-essential git curl wget ca-certificates \
+    build-essential git curl wget ca-certificates file \
     bzip2 unzip tar xz-utils \
     cmake ninja-build \
     python3 python3-pip python3-venv python-is-python3 \
     flex bison gperf ccache \
     libncurses-dev libffi-dev libssl-dev \
     libusb-1.0-0 pkg-config
+  
+  # Armino 的打包器 beken_packager 是 x86-64 ELF；aarch64 主机必须靠 qemu binfmt + amd64 运行库。
+  # 缺了它编译会一路成功到最后一步，才卡在 "Generating binary image" 拿不到 all-app.bin，
+  # 现场极难定位，所以这里装完必须自校验。
+  if [ "$(uname -m)" != "x86_64" ]; then
+    log "==> 安装 amd64 运行库（供 x86-64 打包器 beken_packager）"
+    dpkg --add-architecture amd64 || warn "dpkg --add-architecture amd64 失败"
+    apt update -o Acquire::Retries=3 || warn "apt update(amd64) 失败，继续尝试安装"
+    apt install -y libc6:amd64 libstdc++6:amd64 qemu-user-static binfmt-support \
+      || warn "amd64 运行库安装失败，打包步骤会生成不了 all-app.bin"
+    [ -f /lib/x86_64-linux-gnu/libc.so.6 ] \
+      || warn "缺 /lib/x86_64-linux-gnu/libc.so.6：beken_packager 运行不了"
+    [ -e /proc/sys/fs/binfmt_misc/qemu-x86_64 ] \
+      || warn "qemu-x86_64 binfmt 未注册：可试 systemctl restart systemd-binfmt（容器内需宿主支持）"
+  fi
+  
   # BK SDK 要求 python 指向 python3
   if ! command -v python >/dev/null 2>&1; then
     ln -sf /usr/bin/python3 /usr/local/bin/python
@@ -107,6 +123,33 @@ setup_esp() {
 }
 
 # ---------- 3. BK7258 (Armino) ----------
+fetch_bk_idk_tarball() {
+  local out=/tmp/bk_idk.tgz
+  local urls=(
+    "https://codeload.github.com/bekencorp/bk_idk/tar.gz/$BK_AVDK_BRANCH"
+    "https://ghfast.top/https://github.com/bekencorp/bk_idk/archive/refs/heads/$BK_AVDK_BRANCH.tar.gz"
+  )
+  local u i
+  for u in "${urls[@]}"; do
+    for i in 1 2; do
+      log "下载 bk_idk（$i/2）: ${u%//*}"
+      if curl -fL --connect-timeout 15 --retry 1 -o "$out" "$u" \
+         && gzip -t "$out" 2>/dev/null; then
+        rm -rf "$BK_SDK/bk_idk"; mkdir -p "$BK_SDK/bk_idk"
+        tar -xzf "$out" -C "$BK_SDK/bk_idk" --strip-components=1
+        rm -f "$out"
+        # tarball 装的 bk_idk 是普通目录（无 .git），git submodule status 会显示前缀 '-'，
+        # 属正常；后续脚本以功能文件 bk7258.defconfig 判定，不再依赖 git 状态。
+        log "bk_idk 解包完成: $(du -sh "$BK_SDK/bk_idk" | cut -f1)"
+        return 0
+      fi
+      warn "下载失败或包损坏，重试"
+      rm -f "$out"
+    done
+  done
+  return 1
+}
+
 setup_bk() {
   log "==> 配置 BK7258(Armino) 环境（独立于 ESP）"
   mkdir -p "$BK_ROOT"
@@ -129,41 +172,74 @@ setup_bk() {
   fi
 
   # 3.2 Armino SDK
-  if [ ! -d "$BK_SDK/.git" ]; then
+  if [ ! -f "$BK_SDK/tools/build_main.mk" ]; then
     log "克隆 Armino SDK ($BK_AVDK_BRANCH) ..."
-    if ! git clone -b "$BK_AVDK_BRANCH" --recurse-submodules "$BK_AVDK_GIT_URL" "$BK_SDK"; then
-      warn "递归克隆失败，改为基础克隆 + 手动补子模块"
-      git clone -b "$BK_AVDK_BRANCH" "$BK_AVDK_GIT_URL" "$BK_SDK"
-      git -C "$BK_SDK" submodule update --init --recursive \
-        || warn "子模块仍失败，稍后手动: git -C $BK_SDK submodule update --init --recursive"
-    fi
+    git clone --depth 1 -b "$BK_AVDK_BRANCH" "$BK_AVDK_GIT_URL" "$BK_SDK" \
+      || die "克隆 bk_avdk 失败，检查网络后重跑（可设 BK_AVDK_GIT_URL 走代理）"
   else
     log "Armino SDK 已存在，跳过克隆"
   fi
 
+  # 3.2.1 子模块：浅拉 + 有失败就重试一次
+  if [ ! -f "$BK_SDK/bk_idk/middleware/soc/bk7258/bk7258.defconfig" ]; then
+    log "拉取 bk_idk 子模块（浅）..."
+    git -C "$BK_SDK" submodule update --init --depth 1 bk_idk \
+      || warn "git 子模块失败，转 tarball 兜底"
+  fi
+
+  # 3.2.2 兜底：直接下 tarball 解包（绕开 git 传输，可断点重下但代理不支持 Range，故做整体重试）
+  if [ ! -f "$BK_SDK/bk_idk/middleware/soc/bk7258/bk7258.defconfig" ]; then
+    fetch_bk_idk_tarball || die "bk_idk 仍不可用。请手工把 bk_idk 源码放到 $BK_SDK/bk_idk/ 后重跑"
+  fi
+
+  # 3.2.3 最终校验（这一条能挡住所有"看起来成功其实空目录"）
+  [ -f "$BK_SDK/bk_idk/middleware/soc/bk7258/bk7258.defconfig" ] \
+    || die "bk_idk 不完整（缺 bk7258.defconfig）"
+  log "bk_idk 就绪: $(du -sh "$BK_SDK/bk_idk" | cut -f1)"
+  
   # 3.3 修正 defconfig 里的工具链路径
-  local def="$BK_SDK/middleware/soc/bk7258/bk7258.defconfig"
-  if [ -f "$def" ] && [ -x "$BK_TOOLCHAIN/bin/arm-none-eabi-gcc" ]; then
-    sed -i "s#^CONFIG_TOOLCHAIN_PATH=.*#CONFIG_TOOLCHAIN_PATH=\"$BK_TOOLCHAIN/bin\"#" "$def"
-    log "已写入工具链路径: $def"
-  elif [ -f "$def" ]; then
-    warn "工具链未就绪，暂未修改 defconfig（$def）"
+  # Armino 的 soc_config.mk 把工具链硬编码为 /opt/gcc-arm-none-eabi-10.3-2021.10/bin，
+  # 且用 := 赋值、环境变量无效；建软链是最小侵入方案
+  local TC_LINK="/opt/gcc-arm-none-eabi-10.3-2021.10"
+  if [ -x "$BK_TOOLCHAIN/bin/arm-none-eabi-gcc" ]; then
+    if [ -w /opt ]; then
+      ln -sfn "$BK_TOOLCHAIN" "$TC_LINK"
+      log "已建工具链软链: $TC_LINK -> $BK_TOOLCHAIN"
+    else
+      warn "无 /opt 写权限，未建软链。Armino 编译前需手工: sudo ln -sfn $BK_TOOLCHAIN $TC_LINK"
+    fi
   fi
 
   # 3.4 独立 Python venv（与 ESP 完全隔离）
+  # 注意 setuptools 必须显式安装：Python 3.12+ 已移除标准库 distutils，
+  # 而 Armino 的 tools/build_tools/armino_actions/create_ext.py 首行就 import distutils，
+  # 只有 setuptools 提供的兼容层能顶上。缺它时 build 会报 "No module named 'distutils'"。
   if [ ! -x "$BK_PYENV/bin/python" ]; then
     log "创建 BK 专用 Python venv ..."
     python3 -m venv "$BK_PYENV"
-    local pip="$BK_PYENV/bin/pip"
-    if [ "$USE_CN_MIRROR" = "1" ]; then
-      "$pip" install -q -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple -U pip
-      "$pip" install -q -i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple \
-        pycryptodome click future click_option_group cryptography jinja2 PyYAML cbor2 intelhex
-    else
-      "$pip" install -q pycryptodome click future click_option_group cryptography jinja2 PyYAML cbor2 intelhex
-    fi
+  fi
+
+  # 依赖每次校验式补齐（幂等）：venv 已存在也补，避免旧 venv 里缺 setuptools
+  local pip="$BK_PYENV/bin/pip"
+  local -a pip_opt=(-q)
+  if [ "$USE_CN_MIRROR" = "1" ]; then
+    pip_opt+=(-i https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple)
+  fi
+  "$pip" install "${pip_opt[@]}" -U pip >/dev/null 2>&1 || warn "升级 pip 失败，继续"
+  if ! "$pip" install "${pip_opt[@]}" \
+        setuptools wheel packaging \
+        pyelftools pyserial pexpect \
+        pycryptodome click click_option_group future \
+        cryptography jinja2 PyYAML cbor2 intelhex; then
+    warn "BK venv 依赖安装失败（网络？），编译前请手动补装"
+  fi
+
+  # 导入自检：这 4 个是 build 流程真正用到的，缺一个都会在编译中途才炸
+  if "$BK_PYENV/bin/python" -c \
+       'import setuptools, distutils.dir_util, click, yaml' >/dev/null 2>&1; then
+    log "BK venv 依赖自检通过（setuptools/distutils + click + yaml）"
   else
-    log "BK Python venv 已存在，跳过"
+    die "BK venv 依赖不全（缺 setuptools->distutils 或 click/yaml），先修好再继续"
   fi
 
   log "BK 完成。激活: source $SDK_ROOT/bk-env.sh"
@@ -240,16 +316,35 @@ EOF
 
   cat > "$SDK_ROOT/bk-env.sh" <<'EOF'
 #!/usr/bin/env bash
-# BK Armino 环境激活：进入 bk_idk 目录后执行  source $HOME/sdk/bk-env.sh
+# BK Armino 环境激活（独立模板，可单独 scp 到手机使用）
+# 用法：cd $HOME/sdk/bk/bk_avdk 后执行  source $HOME/sdk/bk-env.sh
+#       （Armino 只能在 bk_avdk 根目录 make；项目软链在 bk_avdk/projects/<项目名>）
 SDK_ROOT="${SDK_ROOT:-$HOME/sdk}"
 BK_ROOT="$SDK_ROOT/bk"
+AVDK="$BK_ROOT/bk_avdk"
+
 export PATH="$BK_ROOT/toolchain/bin:$PATH"
-export CONFIG_TOOLCHAIN_PATH="$BK_ROOT/toolchain/bin"
+
+# Armino 的 bk_idk/middleware/soc/<soc>/soc_config.mk 里是
+#   COMPILER_TOOLCHAIN_PATH := /opt/gcc-arm-none-eabi-10.3-2021.10/bin
+# := 立即赋值，export CONFIG_TOOLCHAIN_PATH 之类完全无效（旧版本脚本那句是死代码），
+# 真正生效的是 setup.sh 建的 /opt 软链，这里只做存在性告警。
+if [ ! -e /opt/gcc-arm-none-eabi-10.3-2021.10 ]; then
+  echo "[bk-env] 警告: 缺 /opt/gcc-arm-none-eabi-10.3-2021.10 软链，Armino 找不到编译器" >&2
+  echo "[bk-env]       修复: ln -sfn $BK_ROOT/toolchain /opt/gcc-arm-none-eabi-10.3-2021.10" >&2
+fi
+if [ ! -f "$AVDK/bk_idk/middleware/soc/bk7258/bk7258.defconfig" ]; then
+  echo "[bk-env] 警告: bk_idk 不完整（缺 bk7258.defconfig），make 会报 No rule to make target" >&2
+fi
+
 if [ -f "$BK_ROOT/python_env/bin/activate" ]; then
   source "$BK_ROOT/python_env/bin/activate"
 fi
+
 echo "[bk-env] $(arm-none-eabi-gcc --version 2>/dev/null | head -1)"
-echo "[bk-env] SDK: $BK_ROOT/bk_avdk/bk_idk"
+echo "[bk-env] SDK: $AVDK"
+echo "[bk-env] 编译: cd $AVDK && make bk7258 PROJECT=<项目名>"
+echo "[bk-env]       或 $SDK_ROOT/build.sh bk <项目目录>"
 EOF
 
   cat > "$SDK_ROOT/stm32-env.sh" <<'EOF'
@@ -270,9 +365,15 @@ EOF
 #!/usr/bin/env bash
 # 统一编译入口（供 WorkBuddy / 人类一键调用）
 # 用法: build.sh {esp|bk|stm32} [项目目录] [编译参数...]
+# 示例: build.sh bk  /root/projects/bk/bk7258_recorder
+#       build.sh bk            # 需已 export PROJECT=<项目名>
+#       build.sh esp /path/to/proj
+#       build.sh stm32 /path/to/proj
 set -euo pipefail
 SDK_ROOT="${SDK_ROOT:-$HOME/sdk}"
-TARGET="${1:-}"; shift 2>/dev/null || true
+BK_TARGET="${BK_TARGET:-bk7258}"
+TARGET="${1:-}"
+if [ $# -gt 0 ]; then shift; fi
 usage() { echo "用法: $0 {esp|bk|stm32} [项目目录] [编译参数...]" >&2; exit 1; }
 [ -n "$TARGET" ] || usage
 case "$TARGET" in
@@ -283,13 +384,47 @@ case "$TARGET" in
 esac
 [ -f "$ENV" ] || { echo "未找到 $ENV，请先运行 setup.sh" >&2; exit 1; }
 source "$ENV"
-if [ $# -gt 0 ] && [ -d "$1" ]; then
-  cd "$1"; shift 2>/dev/null || true
-fi
+
 case "$TARGET" in
-  esp)   exec idf.py build "$@";;
-  bk)    exec make bk7258 "$@";;
-  stm32) exec pio run "$@";;
+  esp)
+    if [ $# -gt 0 ] && [ -d "$1" ]; then cd "$1"; shift; fi
+    exec idf.py build "$@"
+    ;;
+  bk)
+    # 关键差异：Armino 的 Makefile 只有一行 -include tools/build_main.mk，
+    # 只能在 bk_avdk 根目录跑 make；cd 进项目目录会报
+    #   project_main.mk not exist, please check sdk directory
+    # 且 tools/build_main.mk 里是 PROJECT_DIR := ../projects/$(PROJECT)，
+    # 所以项目要软链到 bk_avdk/projects/<项目名>（不是 bk_idk/projects/）。
+    AVDK="$SDK_ROOT/bk/bk_avdk"
+    [ -f "$AVDK/tools/build_main.mk" ] \
+      || { echo "未找到 Armino SDK: $AVDK（先跑 setup.sh）" >&2; exit 1; }
+    PROJ=""
+    if [ $# -gt 0 ] && [ -d "$1" ]; then
+      PROJ="$(cd "$1" && pwd)"; shift
+    fi
+    if [ -n "$PROJ" ]; then
+      project="$(basename "$PROJ")"
+      mkdir -p "$AVDK/projects"
+      ln -sfn "$PROJ" "$AVDK/projects/$project"
+      PROJECT="$project"
+    else
+      PROJECT="${PROJECT:-}"
+      if [ -z "$PROJECT" ]; then
+        echo "用法: $0 bk <项目目录> [编译参数...]（或先 export PROJECT=<项目名>）" >&2
+        exit 1
+      fi
+      [ -d "$AVDK/projects/$PROJECT" ] \
+        || { echo "项目未软链到 $AVDK/projects/$PROJECT" >&2; exit 1; }
+    fi
+    cd "$AVDK"
+    echo "[build] Armino target=$BK_TARGET PROJECT=$PROJECT cwd=$AVDK"
+    exec make "$BK_TARGET" PROJECT="$PROJECT" "$@"
+    ;;
+  stm32)
+    if [ $# -gt 0 ] && [ -d "$1" ]; then cd "$1"; shift; fi
+    exec pio run "$@"
+    ;;
 esac
 EOF
 
@@ -301,7 +436,6 @@ EOF
 set -uo pipefail
 SDK_ROOT="${SDK_ROOT:-$HOME/sdk}"
 ESP_TOOLS="$SDK_ROOT/esp/tools"
-BK_TC="$SDK_ROOT/bk/toolchain/bin"
 STM32_TC="$SDK_ROOT/stm32/toolchain/bin"
 CHIP="${1:-}"
 if [ -z "$CHIP" ]; then
@@ -327,12 +461,35 @@ case "${CHIP,,}" in
     fi
     ;;
   bk*)
-    if [ -x "$BK_TC/arm-none-eabi-gcc" ]; then
-      echo "[OK] $CHIP 就绪（arm-none-eabi 工具链已安装）"
+    RC=0
+    BK_ROOT="$SDK_ROOT/bk"
+    AVDK="$BK_ROOT/bk_avdk"
+    ng() { echo "[NG] $1" >&2; RC=1; }
+    [ -x "$BK_ROOT/toolchain/bin/arm-none-eabi-gcc" ] \
+      || ng "缺 arm-none-eabi 工具链（重跑 setup.sh）"
+    [ -e /opt/gcc-arm-none-eabi-10.3-2021.10 ] \
+      || ng "缺 /opt/gcc-arm-none-eabi-10.3-2021.10 软链（Armino soc_config.mk 用 := 写死该路径，环境变量覆盖不了）"
+    [ -f "$AVDK/tools/build_main.mk" ] \
+      || ng "Armino SDK 不完整（缺 tools/build_main.mk）"
+    [ -f "$AVDK/bk_idk/middleware/soc/bk7258/bk7258.defconfig" ] \
+      || ng "bk_idk 不完整（缺 bk7258.defconfig，重跑 setup.sh 走 tarball 兜底）"
+    if [ -x "$BK_ROOT/python_env/bin/python" ]; then
+      "$BK_ROOT/python_env/bin/python" -c \
+        'import setuptools, distutils.dir_util, click, yaml' >/dev/null 2>&1 \
+        || ng "BK venv 缺依赖（重点：setuptools 提供 Python 3.12+ 已移除的 distutils）"
     else
-      echo "[NG] $CHIP 未就绪：缺 arm-none-eabi 工具链；重跑 setup.sh 补装" >&2
-      exit 1
+      ng "BK venv 不存在（重跑 setup.sh）"
     fi
+    if [ "$(uname -m)" != "x86_64" ]; then
+      [ -f /lib/x86_64-linux-gnu/libc.so.6 ] \
+        || ng "缺 amd64 运行库（x86-64 打包器跑不了，生成不了 all-app.bin）"
+    fi
+    if [ $RC -eq 0 ]; then
+      echo "[OK] $CHIP 就绪（工具链 / /opt 软链 / Armino SDK / bk_idk / venv 依赖 / 打包器运行库）"
+    else
+      echo "[NG] $CHIP 未就绪，见上方各项" >&2
+    fi
+    exit $RC
     ;;
   stm32*)
     if [ -x "$STM32_TC/arm-none-eabi-gcc" ]; then

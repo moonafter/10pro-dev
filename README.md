@@ -52,8 +52,8 @@ source ~/sdk/esp-env.sh          # 激活 ESP 环境
 idf.py build
 
 # —— BK 项目 ——
-cd ~/sdk/bk/bk_avdk/bk_idk
-source ~/sdk/bk-env.sh           # 激活 BK 环境
+cd ~/sdk/bk/bk_avdk             # Armino 只能在 SDK 根目录 make
+source ~/sdk/bk-env.sh          # 激活 BK 环境
 make bk7258 PROJECT=media/doorbell
 
 # —— STM32 项目 ——
@@ -70,11 +70,13 @@ WorkBuddy 通过 SSH 执行命令时，**每次都是独立的非交互 shell**�
 
 ```bash
 ~/sdk/build.sh esp   ~/projects/esp/hello_world
-~/sdk/build.sh bk    ~/sdk/bk/bk_avdk/bk_idk PROJECT=my_proj
+~/sdk/build.sh bk    ~/projects/bk/my_proj          # 自动软链到 bk_avdk/projects/my_proj
+~/sdk/build.sh bk                                    # 或先 export PROJECT=my_proj
 ~/sdk/build.sh stm32 ~/projects/stm32/myproj
 ```
 
-`build.sh` 内部会**自动 `source` 正确环境 → 切到项目目录 → 执行编译**，AI 无需理解三套环境的隔离细节。
+`build.sh` 内部会**自动 `source` 正确环境 → 切到正确的工作目录 → 执行编译**，AI 无需理解三套环境的隔离细节。
+BK 分支有两处与直觉不同，脚本已内建处理：`cd` 到 `bk_avdk` 根目录（不是项目目录）再 `make`；项目软链到 `bk_avdk/projects/<名>`（不是 `bk_idk/projects/`）。
 
 **让 WorkBuddy 知道规则**（任选其一）：
 
@@ -166,10 +168,15 @@ WorkBuddy 本身不内置 SSH 客户端，通过 **SSH MCP**（`@fangjunjie/ssh-
 |---|---|---|---|
 | 工具链 | `esp/tools`（xtensa-esp-elf / riscv32-esp-elf） | `bk/toolchain`（arm-none-eabi） | `stm32/toolchain`（软链复用 BK 的 arm-none-eabi） |
 | Python | `esp/python_env`（IDF 官方 venv） | `bk/python_env`（自建 venv） | `stm32/python_env`（自建 venv，含 PlatformIO） |
-| 环境变量 | `IDF_PATH` / `IDF_TOOLS_PATH` / `IDF_PYTHON_ENV_PATH` | `PATH` 前缀 + `CONFIG_TOOLCHAIN_PATH` | `PATH` 前缀 |
+| 环境变量 | `IDF_PATH` / `IDF_TOOLS_PATH` / `IDF_PYTHON_ENV_PATH` | `PATH` 前缀 + `/opt` 软链 | `PATH` 前缀 |
 | 激活方式 | `source esp-env.sh` | `source bk-env.sh` | `source stm32-env.sh` |
 
-因为工具链可执行文件名不同（`xtensa-esp32-elf-gcc` vs `arm-none-eabi-gcc`），即使误把两个环境同时激活也不会发生命令冲突；真正的隔离点在于 `IDF_TOOLS_PATH` 与 `CONFIG_TOOLCHAIN_PATH` 各自指向独立目录。
+因为工具链可执行文件名不同（`xtensa-esp32-elf-gcc` vs `arm-none-eabi-gcc`），即使误把两个环境同时激活也不会发生命令冲突；真正的隔离点在于 `IDF_TOOLS_PATH` 与 BK 的 `PATH` 前缀各自指向独立目录。
+
+> BK 侧没有可用的环境变量开关：Armino 的 `bk_idk/middleware/soc/<soc>/soc_config.mk` 用
+> `COMPILER_TOOLCHAIN_PATH := /opt/gcc-arm-none-eabi-10.3-2021.10/bin` 写死路径，`:=` 立即赋值，
+> `export CONFIG_TOOLCHAIN_PATH=...` 无效。`setup.sh` 的做法是建
+> `/opt/gcc-arm-none-eabi-10.3-2021.10 -> $SDK_ROOT/bk/toolchain` 软链，零改 SDK。
 
 ## 常见问题
 
@@ -188,7 +195,7 @@ ESP-IDF 工具链 + SDK 约需 14 GB，BK 工具链 + SDK 约 3~5 GB。建议容
 
 **5. 编译产物在哪（供烧录）**
 - ESP：`build/bootloader/bootloader.bin`、`build/partition_table/partition-table.bin`、`build/项目名.bin`
-- BK：`build/app/bk7258/all-app.bin`（完整镜像）
+- BK：`build/<项目名>/bk7258/all-app.bin`（完整镜像，整片烧这个；`app.bin` / `app1.bin` / `app2.bin` / `bootloader.bin` 在同目录）
 - STM32：PlatformIO 在 `.pio/build/<board>/firmware.bin`；裸编译在 `build/` 下的 `.elf`/`.bin`/`.hex`
 
 烧录放电脑：ESP 用 `esptool.py`，BK 用博通官方烧录工具，STM32 用 ST-Link（STM32CubeProgrammer / STM32 ST-LINK Utility / `st-flash`）；固件用 `scp` 拉回电脑即可（详见前面对话的工作流）。
@@ -198,3 +205,38 @@ STM32 与 BK7258 都是 Cortex-M 芯片，交叉编译器同为 `arm-none-eabi`�
 
 **7. PlatformIO 的 aarch64 支持**
 PlatformIO Core 官方支持 Linux ARM64。个别 framework/toolchain 若缺 arm64 预编译包，`pio run` 会报错，此时改用方式二（`STM32CubeMX` 生成 Makefile/CMake 工程 + 裸 `arm-none-eabi-gcc` 编译）即可，两条路线共享同一份工具链。
+
+**8. 编译最后一步失败：生成不了 `all-app.bin`（只有 `app.elf`）**
+Armino 的打包器 `bk_idk/tools/env_tools/beken_packager/beken_packager` 是 **x86-64 ELF**，
+aarch64 主机靠 qemu binfmt 执行。缺 amd64 运行库时前面的编译全部成功，只在
+`Generating binary image` 这一步失败，很容易误判成 SDK 问题。`setup.sh` 已自动处理：
+
+```bash
+dpkg --add-architecture amd64 && apt update
+apt install -y libc6:amd64 libstdc++6:amd64 qemu-user-static binfmt-support
+ls /lib/x86_64-linux-gnu/libc.so.6        # 必须有
+ls /proc/sys/fs/binfmt_misc/qemu-x86_64   # 必须有，否则 systemctl restart systemd-binfmt
+```
+
+**9. 报 `ModuleNotFoundError: No module named 'distutils'`**
+Python 3.12+ 移除了标准库 `distutils`，而 Armino 的
+`bk_idk/tools/build_tools/armino_actions/create_ext.py` 首行就 `from distutils.dir_util import copy_tree`。
+根因是 **BK venv 里没有 `setuptools`**（它提供 distutils 兼容层），不是系统 Python 的问题：
+
+```bash
+~/sdk/bk/python_env/bin/pip install setuptools
+~/sdk/bk/python_env/bin/python -c 'import distutils.dir_util; print("ok")'
+```
+
+`setup.sh` 现在把 `setuptools` 写进 pip 列表，并在末尾做导入自检，缺了直接 `die`。
+
+**10. `make bk7258` 报 `No rule to make target` 或 `project_main.mk not exist`**
+两种原因：① `bk_idk` 子模块是空的（`bk7258.defconfig` 不存在）——重跑 `setup.sh`，
+它会用 `--depth 1` 浅克隆，失败再走 codeload/ghfast.top 的 tarball 兜底；
+② 在项目目录里跑了 `make`——Armino 必须在 `~/sdk/bk/bk_avdk` 根目录编译。
+用 `~/sdk/build.sh bk <项目目录>` 可同时避开这两个坑。
+
+**11. 校验烧录文件时别比对 MD5**
+`all-app.bin` 里编进了 `__DATE__` / `__TIME__`，每次编译 MD5 都会变（大小不变）。
+另外它**不是**把 `app.bin` 原样拼接：镜像从分区偏移 `0x11000` 起，**每 32 字节数据后插 2 字节 CRC**，
+所以 `strings all-app.bin | grep xxx` 查不到字符串并不代表没编进去。要核实内容请对 `app.bin` 做检查。

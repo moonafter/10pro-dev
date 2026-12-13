@@ -9,7 +9,7 @@
 | 目标 | 实际执行的命令 | 示例 |
 |---|---|---|
 | `esp` | `idf.py build` | `~/sdk/build.sh esp ~/projects/esp/hello_world` |
-| `bk` | `make bk7258` | `~/sdk/build.sh bk ~/sdk/bk/bk_avdk/bk_idk PROJECT=my_proj` |
+| `bk` | `make bk7258 PROJECT=<项目名>` | `~/sdk/build.sh bk ~/projects/bk/my_proj` |
 | `stm32` | `pio run` | `~/sdk/build.sh stm32 ~/projects/stm32/myproj` |
 
 ## 项目目录约定
@@ -22,20 +22,26 @@
 | STM32 | `~/projects/stm32/<项目>` | 自由目录（PlatformIO 或 STM32CubeMX 工程） |
 | BK | `~/projects/bk/<项目>` | 代码放这里，再软链进 SDK（见下） |
 
-**BK 特殊处理**：Armino 的 `make bk7258 PROJECT=xxx` 只能编译 `bk_idk/projects/` 下的工程，所以 BK 代码放独立目录后，用软链挂进 SDK：
+**BK 特殊处理**：Armino 的 `make bk7258 PROJECT=xxx` 读的是 `tools/build_main.mk` 里的
+`PROJECT_DIR := ../projects/$(PROJECT)`，即项目必须出现在 **`bk_avdk/projects/`** 下
+（不是 `bk_idk/projects/`）。所以 BK 代码放独立目录后，用软链挂进 SDK：
 
 ```bash
-ln -s ~/projects/bk/my_proj ~/sdk/bk/bk_avdk/bk_idk/projects/my_proj
+ln -s ~/projects/bk/my_proj ~/sdk/bk/bk_avdk/projects/my_proj
 ```
 
 规则：
 - 找不到项目时，优先去 `~/projects/` 下按平台子目录查找。
-- BK 工程的编译目录固定是 `~/sdk/bk/bk_avdk/bk_idk`，`PROJECT=<项目名>` 是相对 `projects/` 的路径。
+- BK 工程的编译工作目录固定是 **`~/sdk/bk/bk_avdk`**（Armino 的 Makefile 只有一行
+  `-include tools/build_main.mk`，`cd` 进项目目录再 `make` 会报
+  `project_main.mk not exist, please check sdk directory`）。
+- `build.sh bk <项目目录>` 会自动建软链、切到 `bk_avdk` 再 `make bk7258 PROJECT=<项目名>`。
 
 ## SDK 源码位置与查接口方法
 
 - ESP-IDF：`~/sdk/esp/esp-idf`（头文件在 `components/*/include/`，用法示例在 `examples/`）
-- Armino：`~/sdk/bk/bk_avdk`（头文件在 `middleware/`、`components/`，demo 在 `bk_idk/projects/`）
+- Armino：`~/sdk/bk/bk_avdk`（头文件在 `middleware/`、`components/`，demo 在 `projects/`，
+  芯片级代码在 `bk_idk/`）
 - STM32：按工程定位（CubeMX 在 `<工程>/Drivers/`，PlatformIO 在 `~/.platformio/packages/`）
 
 查接口的标准动作：
@@ -52,16 +58,17 @@ ln -s ~/projects/bk/my_proj ~/sdk/bk/bk_avdk/bk_idk/projects/my_proj
 4. **编译前可先自检环境**：`~/sdk/check_env.sh <芯片型号>`，输出 `[OK]` 表示就绪、`[NG]` 表示未就绪（退出码 0/1）。未就绪时按提示补装，不要盲目编译。
 5. 若需执行编译之外的命令（如 `git`、查看代码），可单独 `source` 对应环境后再执行：
    - ESP：`source ~/sdk/esp-env.sh && idf.py build`
-   - BK：`source ~/sdk/bk-env.sh && make bk7258 PROJECT=xxx`
+   - BK：`source ~/sdk/bk-env.sh && cd ~/sdk/bk/bk_avdk && make bk7258 PROJECT=xxx`
+     （**必须先 cd 到 `bk_avdk` 根目录**，不要在项目目录里 make）
    - STM32：`source ~/sdk/stm32-env.sh && pio run`
-6. **项目代码放 `~/projects/<平台>/<项目>`**，严禁放进 `~/sdk`；BK 工程需先软链进 `bk_idk/projects/`（详见「项目目录约定」）。
+6. **项目代码放 `~/projects/<平台>/<项目>`**，严禁放进 `~/sdk`；BK 工程需先软链进 `bk_avdk/projects/`（详见「项目目录约定」）。
 
 ## 编译产物位置
 
 | 目标 | 产物 |
 |---|---|
 | ESP | `build/bootloader/bootloader.bin`、`build/partition_table/partition-table.bin`、`build/<项目名>.bin` |
-| BK | `build/app/bk7258/all-app.bin`（完整镜像） |
+| BK | `build/<项目名>/bk7258/all-app.bin`（完整镜像，整片烧这个）<br>`app.bin` / `app1.bin` / `app2.bin` / `bootloader.bin` 在同目录 |
 | STM32 | `.pio/build/<board>/firmware.bin`（PlatformIO）或 `build/*.bin`（裸编译） |
 
 ## 其他约定
